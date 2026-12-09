@@ -29,10 +29,10 @@ from adafruit_display_text import label
 import adafruit_ntp
 import adafruit_minimqtt.adafruit_minimqtt as MQTT
 
-# ==================== KONFIGURATION - pro Geraet anpassen ====================
+# ---- Konfiguration (identisch zu matrix6.yaml / Matrix5) ----
 WIFI_SSID = "<wifi-ssid>"
 WIFI_PASSWORD = "<wifi-passwort>"
-STATIC_IP = "<statische-ip>"        # pro Geraet eine eigene freie IP im selben Subnetz
+STATIC_IP = "<statische-ip>"
 GATEWAY = "<gateway-ip>"
 SUBNET = "255.255.255.0"
 DNS = "<dns-ip>"
@@ -41,18 +41,17 @@ MQTT_BROKER = "<mqtt-broker-ip>"
 MQTT_PORT = 1883
 MQTT_USER = "<mqtt-user>"
 MQTT_PASSWORD = "<mqtt-passwort>"
-MQTT_TOPIC = "cmnd/Matrix6/strompreis"  # pro Geraet: cmnd/Matrix7/strompreis, ...
+MQTT_TOPIC = "cmnd/Matrix6/strompreis"
+DIM_TOPIC = "cmnd/Matrix6/DisplayDimmer"
 
-# VLAN mit IoT-Isolation blockt ggf. externes NTP -> lokalen Router/Gateway
-# als NTP-Server verwenden, nicht pool.ntp.org.
+# VLAN12 blockt externes NTP -> USG (Gateway) MUSS zuerst/als einziger Server
+# verwendet werden, siehe feedback_solar_ntp_vlan12-Erfahrung.
 NTP_SERVER = "<ntp-server-ip>"
-# ===============================================================================
 
 PANEL_WIDTH = 64
 PANEL_HEIGHT = 32
 
-# ---- FM6126A Unlock-Sequenz (nur noetig bei FM6126A-Shift-Treiber-Panels -
-# ohne diese Sequenz bleibt das Panel dauerhaft schwarz) ----
+# ---- FM6126A Unlock-Sequenz ----
 C12 = [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
 C13 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
 
@@ -95,9 +94,7 @@ print("FM6126A-Unlock...")
 fm6126a_reset()
 time.sleep(0.05)
 
-# ---- Display-Init. WICHTIG: release_displays() IMMER vor rgbmatrix.RGBMatrix(),
-# sonst "ValueError: IOx in use" bei jedem Soft-Reload (Pins werden bei einem
-# Absturz/Ctrl-C nicht automatisch freigegeben). ----
+# ---- Display-Init ----
 displayio.release_displays()
 
 matrix = rgbmatrix.RGBMatrix(
@@ -105,21 +102,21 @@ matrix = rgbmatrix.RGBMatrix(
     height=PANEL_HEIGHT,
     bit_depth=4,
     rgb_pins=[board.IO4, board.IO5, board.IO6, board.IO7, board.IO15, board.IO16],
-    addr_pins=[board.IO17, board.IO18, board.IO8, board.IO9],  # 1/16-Scan, kein E-Pin
+    addr_pins=[board.IO17, board.IO18, board.IO8, board.IO9],
     clock_pin=board.IO13,
     latch_pin=board.IO11,
     output_enable_pin=board.IO12,
 )
 display = framebufferio.FramebufferDisplay(matrix, auto_refresh=True)
 
-# ---- Farben je Preis-Einstufung (gleiche Schwellwerte wie Matrix5/sensor.tibber_preis_status) ----
+# ---- Farben (wie matrix6.yaml-Lambda) ----
 WHITE = 0xFFFFFF
 GREEN = 0x00DC00
 YELLOW = 0xE6BE00
 RED = 0xE60000
 
 
-def color_for(level):
+def base_color_for(level):
     if level == "guenstig":
         return GREEN
     if level == "teuer":
@@ -127,7 +124,32 @@ def color_for(level):
     return YELLOW
 
 
-# ---- Anzeige-Layout: 2 Zeilen a 16px, links Uhrzeit/Zeit+Marker (weiss),
+# ---- Software-Dimmen (RGBMatrix.brightness kann nur an/aus). Prozent kommt per
+# MQTT (cmnd/Matrix6/DisplayDimmer, retained, 0-100) von Node-RED. Bei bit_depth=4
+# ist die kleinste sichtbare Stufe 0x10 -> jeder nicht-schwarze Kanal wird auf
+# mindestens diese Stufe geklemmt, sonst waere das Panel bei 1% komplett schwarz. ----
+DEFAULT_DIM = 15
+dim = {"pct": DEFAULT_DIM}
+
+
+def scaled(c):
+    pct = dim["pct"]
+    if pct <= 0:
+        return 0x000000
+    out = 0
+    for shift in (16, 8, 0):
+        v = (c >> shift) & 0xFF
+        if v:
+            v = max(0x10, v * pct // 100)
+        out |= v << shift
+    return out
+
+
+def color_for(level):
+    return scaled(base_color_for(level))
+
+
+# ---- Anzeige-Layout: 2 Zeilen a 16px, links Uhrzeit(weiss)/Zeit+Marker,
 # rechts farbcodierter Preis ----
 group = displayio.Group()
 
@@ -141,7 +163,6 @@ group.append(price_now_label)
 group.append(time_cheap_label)
 group.append(price_cheap_label)
 display.root_group = group
-
 
 # ---- WiFi (mit Reconnect-Funktion fuer Dauerbetrieb) ----
 def wifi_connect():
@@ -164,9 +185,7 @@ wifi_connect()
 pool = socketpool.SocketPool(wifi.radio)
 
 
-# ---- NTP + EU-DST-Berechnung. adafruit_ntp kennt keine Zeitzonen/Sommerzeit,
-# daher hier per last-Sunday-of-March/October-Regel selbst berechnet
-# (Howard-Hinnant civil_from_days-Algorithmus fuer die Wochentagsberechnung). ----
+# ---- NTP + EU-DST-Berechnung (last-Sunday-of-March/October-Regel) ----
 def days_from_civil(y, m, d):
     y -= 1 if m <= 2 else 0
     era = (y if y >= 0 else y - 399) // 400
@@ -226,6 +245,13 @@ state = {
 }
 
 
+def apply_dim():
+    time_label.color = scaled(WHITE)
+    time_cheap_label.color = scaled(WHITE)
+    price_now_label.color = color_for(state["level_now"])
+    price_cheap_label.color = color_for(state["level_cheap"])
+
+
 def update_display():
     price_now_label.text = "{:.1f}".format(state["price_now"])
     price_now_label.color = color_for(state["level_now"])
@@ -235,8 +261,19 @@ def update_display():
     price_cheap_label.color = color_for(state["level_cheap"])
 
 
+apply_dim()  # Startwert (15%) sofort anwenden, bis retained MQTT-Wert eintrifft
+
+
 def on_message(client, topic, message):
     print("MQTT <", topic, message)
+    if topic.endswith("/DisplayDimmer"):
+        try:
+            dim["pct"] = max(0, min(100, int(float(message))))
+        except ValueError as e:
+            print("Dimmer-Parse-Fehler:", e)
+            return
+        apply_dim()
+        return
     try:
         data = json.loads(message)
     except ValueError as e:
@@ -263,6 +300,7 @@ mqtt_client.on_message = on_message
 print("MQTT verbinde...")
 mqtt_client.connect()
 mqtt_client.subscribe(MQTT_TOPIC)
+mqtt_client.subscribe(DIM_TOPIC)
 print("MQTT verbunden + abonniert:", MQTT_TOPIC)
 
 # ---- Watchdog fuer unbeaufsichtigten Dauerbetrieb: haengt die Hauptschleife
@@ -291,6 +329,7 @@ while True:
                 microcontroller.watchdog.feed()
                 mqtt_client.connect()
                 mqtt_client.subscribe(MQTT_TOPIC)
+                mqtt_client.subscribe(DIM_TOPIC)
                 print("MQTT nach WiFi-Reconnect wieder verbunden")
             except Exception as e:
                 print("WiFi/MQTT-Reconnect fehlgeschlagen:", e)
@@ -302,6 +341,7 @@ while True:
         try:
             mqtt_client.reconnect()
             mqtt_client.subscribe(MQTT_TOPIC)
+            mqtt_client.subscribe(DIM_TOPIC)
         except Exception as e2:
             print("Reconnect fehlgeschlagen:", e2)
             time.sleep(5)

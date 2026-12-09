@@ -2447,5 +2447,125 @@
     "x": 650,
     "y": 480,
     "wires": []
+  },
+  {
+    "id": "tab_matrix6dim",
+    "type": "tab",
+    "label": "Matrix6 (Dimming)",
+    "disabled": false,
+    "info": "Tag/Nacht-Helligkeit fuer Matrix6 (CircuitPython, Software-Dimmen). 07-22 Uhr 15%, 22-07 Uhr 1%. Retained an cmnd/Matrix6/DisplayDimmer."
+  },
+  {
+    "id": "m6_dim_night",
+    "type": "inject",
+    "z": "tab_matrix6dim",
+    "name": "22:00 -> Dimmen",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "00 22 * * *",
+    "once": false,
+    "onceDelay": "",
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 190,
+    "y": 60,
+    "wires": [
+      [
+        "m6_dim_check"
+      ]
+    ]
+  },
+  {
+    "id": "m6_dim_day",
+    "type": "inject",
+    "z": "tab_matrix6dim",
+    "name": "07:00 -> Hell",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "00 07 * * *",
+    "once": false,
+    "onceDelay": "",
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 190,
+    "y": 120,
+    "wires": [
+      [
+        "m6_dim_check"
+      ]
+    ]
+  },
+  {
+    "id": "m6_dim_startup",
+    "type": "inject",
+    "z": "tab_matrix6dim",
+    "name": "Startup -> Helligkeit pruefen",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "10",
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 190,
+    "y": 180,
+    "wires": [
+      [
+        "m6_dim_check"
+      ]
+    ]
+  },
+  {
+    "id": "m6_dim_check",
+    "type": "function",
+    "z": "tab_matrix6dim",
+    "name": "Tag/Nacht",
+    "func": "var h = new Date().getHours();\nif (h >= 22 || h < 7) {\n    msg.payload = 1;  // Nacht 22-07 Uhr: 1%\n} else {\n    msg.payload = 15; // Tag 07-22 Uhr: 15%\n}\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 430,
+    "y": 120,
+    "wires": [
+      [
+        "m6_mqtt_dimmer"
+      ]
+    ]
+  },
+  {
+    "id": "m6_mqtt_dimmer",
+    "type": "mqtt out",
+    "z": "tab_matrix6dim",
+    "name": "cmnd/Matrix6/DisplayDimmer",
+    "topic": "cmnd/Matrix6/DisplayDimmer",
+    "qos": "0",
+    "retain": "true",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "mqtt_nuc",
+    "x": 690,
+    "y": 120,
+    "wires": []
   }
 ]
