@@ -1,0 +1,7 @@
+# CircuitPython Web Workflow (OTA-Ersatz): Datei-Upload per HTTP statt USB.
+# Erreichbar unter http://<statische-ip>/ (Browser) bzw. /fs/ (REST, Basic-Auth, User leer).
+# Schreibzugriff geht nur, wenn CIRCUITPY NICHT per USB am Host gemountet ist.
+CIRCUITPY_WIFI_SSID = "<wifi-ssid>"
+CIRCUITPY_WIFI_PASSWORD = "<wifi-passwort>"
+CIRCUITPY_WEB_API_PASSWORD = "<zufaelliges-passwort>"
+CIRCUITPY_WEB_API_PORT = 80

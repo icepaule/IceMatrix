@@ -12,6 +12,7 @@ Nur die 6 Werte in der KONFIGURATION unten muessen pro Geraet angepasst werden, 
 ist unveraendert wiederverwendbar.
 """
 import time
+import gc
 import json
 import wifi
 import ipaddress
@@ -43,6 +44,11 @@ MQTT_USER = "<mqtt-user>"
 MQTT_PASSWORD = "<mqtt-passwort>"
 MQTT_TOPIC = "cmnd/Matrix6/strompreis"
 DIM_TOPIC = "cmnd/Matrix6/DisplayDimmer"
+RESTART_TOPIC = "cmnd/Matrix6/Restart"   # beliebige Payload -> Hard-Reset
+POWER_TOPIC = "cmnd/Matrix6/Power"       # 0/1 bzw. OFF/ON -> Panel aus/an
+LWT_TOPIC = "tele/Matrix6/LWT"           # retained: Online / Offline (LWT)
+STATE_TOPIC = "tele/Matrix6/STATE"       # JSON-Status alle 60 s
+STALE_AFTER = 900                        # s ohne strompreis-Update -> "--.-" (Node-RED sendet jede Minute)
 
 # VLAN12 blockt externes NTP -> USG (Gateway) MUSS zuerst/als einziger Server
 # verwendet werden, siehe feedback_solar_ntp_vlan12-Erfahrung.
@@ -242,17 +248,28 @@ state = {
     "cheap_tomorrow": False,
     "price_cheap": 0.0,
     "level_cheap": "normal",
+    "last_update": None,   # monotonic-Zeit des letzten strompreis-Updates
+    "stale": True,
+    "power": True,
 }
+boot_time = time.monotonic()
 
 
 def apply_dim():
     time_label.color = scaled(WHITE)
     time_cheap_label.color = scaled(WHITE)
-    price_now_label.color = color_for(state["level_now"])
-    price_cheap_label.color = color_for(state["level_cheap"])
+    update_display()
 
 
 def update_display():
+    # Veraltete Daten (kein Update seit STALE_AFTER s) NICHT als aktuell anzeigen.
+    if state["stale"]:
+        price_now_label.text = "--.-"
+        price_cheap_label.text = "--.-"
+        time_cheap_label.text = "--:-- "
+        price_now_label.color = scaled(WHITE)
+        price_cheap_label.color = scaled(WHITE)
+        return
     price_now_label.text = "{:.1f}".format(state["price_now"])
     price_now_label.color = color_for(state["level_now"])
     marker = "^" if state["cheap_tomorrow"] else " "
@@ -261,11 +278,30 @@ def update_display():
     price_cheap_label.color = color_for(state["level_cheap"])
 
 
+def set_power(on):
+    state["power"] = on
+    try:
+        matrix.brightness = 1.0 if on else 0.0  # RGBMatrix: nur an/aus
+    except Exception as e:
+        print("Power-Fehler:", e)
+
+
 apply_dim()  # Startwert (15%) sofort anwenden, bis retained MQTT-Wert eintrifft
 
 
 def on_message(client, topic, message):
     print("MQTT <", topic, message)
+    if topic == RESTART_TOPIC:
+        # Retained-Altlasten direkt nach dem Start ignorieren (sonst Reset-Schleife)
+        if time.monotonic() - boot_time > 20:
+            print("Restart per MQTT")
+            mqtt_client.publish(LWT_TOPIC, "Offline", retain=True)
+            time.sleep(0.5)
+            microcontroller.reset()
+        return
+    if topic == POWER_TOPIC:
+        set_power(str(message).strip().upper() in ("1", "ON", "TRUE"))
+        return
     if topic.endswith("/DisplayDimmer"):
         try:
             dim["pct"] = max(0, min(100, int(float(message))))
@@ -285,6 +321,8 @@ def on_message(client, topic, message):
     state["cheap_tomorrow"] = bool(data.get("cheap_tomorrow", state["cheap_tomorrow"]))
     state["price_cheap"] = float(data.get("price_cheap", state["price_cheap"]))
     state["level_cheap"] = data.get("level_cheap", state["level_cheap"])
+    state["last_update"] = time.monotonic()
+    state["stale"] = False
     update_display()
 
 
@@ -297,10 +335,18 @@ mqtt_client = MQTT.MQTT(
 )
 mqtt_client.on_message = on_message
 
+mqtt_client.will_set(LWT_TOPIC, "Offline", retain=True)
+
+
+def mqtt_subscribe_all():
+    for t in (MQTT_TOPIC, DIM_TOPIC, RESTART_TOPIC, POWER_TOPIC):
+        mqtt_client.subscribe(t)
+    mqtt_client.publish(LWT_TOPIC, "Online", retain=True)
+
+
 print("MQTT verbinde...")
 mqtt_client.connect()
-mqtt_client.subscribe(MQTT_TOPIC)
-mqtt_client.subscribe(DIM_TOPIC)
+mqtt_subscribe_all()
 print("MQTT verbunden + abonniert:", MQTT_TOPIC)
 
 # ---- Watchdog fuer unbeaufsichtigten Dauerbetrieb: haengt die Hauptschleife
@@ -313,6 +359,7 @@ microcontroller.watchdog.mode = watchdog.WatchDogMode.RESET
 last_clock_update = 0
 last_ntp_sync = time.monotonic()
 last_wifi_check = time.monotonic()
+last_state_pub = 0
 
 while True:
     microcontroller.watchdog.feed()
@@ -328,8 +375,7 @@ while True:
                 wifi_connect()
                 microcontroller.watchdog.feed()
                 mqtt_client.connect()
-                mqtt_client.subscribe(MQTT_TOPIC)
-                mqtt_client.subscribe(DIM_TOPIC)
+                mqtt_subscribe_all()
                 print("MQTT nach WiFi-Reconnect wieder verbunden")
             except Exception as e:
                 print("WiFi/MQTT-Reconnect fehlgeschlagen:", e)
@@ -340,8 +386,7 @@ while True:
         print("MQTT-Loop-Fehler, versuche Reconnect:", e)
         try:
             mqtt_client.reconnect()
-            mqtt_client.subscribe(MQTT_TOPIC)
-            mqtt_client.subscribe(DIM_TOPIC)
+            mqtt_subscribe_all()
         except Exception as e2:
             print("Reconnect fehlgeschlagen:", e2)
             time.sleep(5)
@@ -351,6 +396,33 @@ while True:
         last_clock_update = now
         t = time.localtime()
         time_label.text = "{:02d}:{:02d}".format(t.tm_hour, t.tm_min)
+
+    # Stale-Erkennung
+    lu = state["last_update"]
+    is_stale = lu is None or (now - lu) > STALE_AFTER
+    if is_stale != state["stale"]:
+        state["stale"] = is_stale
+        update_display()
+
+    # Status-Telemetrie alle 60 s
+    if now - last_state_pub >= 60:
+        last_state_pub = now
+        try:
+            # LWT erneut setzen: ein altes Will der Vorsitzung (gleiche Client-ID)
+            # kann sonst nach dem Reconnect "Offline" ueber "Online" schreiben.
+            mqtt_client.publish(LWT_TOPIC, "Online", retain=True)
+            rssi = wifi.radio.ap_info.rssi if wifi.radio.ap_info else None
+            mqtt_client.publish(STATE_TOPIC, json.dumps({
+                "uptime": int(now - boot_time),
+                "rssi": rssi,
+                "mem_free": gc.mem_free(),
+                "dim": dim["pct"],
+                "power": state["power"],
+                "stale": state["stale"],
+                "reset_reason": str(microcontroller.cpu.reset_reason),
+            }))
+        except Exception as e:
+            print("STATE-Publish-Fehler:", e)
 
     if now - last_ntp_sync >= 3600:
         last_ntp_sync = now
