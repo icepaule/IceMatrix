@@ -103,6 +103,11 @@ kein Fehler, sondern korrektes Verhalten (kein Sensor zeigt "die Zukunft" der Ge
 das Template prüft deshalb zuerst `binary_sensor.paule_best_price_period` und zeigt in dem
 Fall `JETZT` statt einer (nicht existenten) zukünftigen Uhrzeit.
 
+**Ersatzzeit ohne Bestpreis-Periode**: Ist die heutige Periode vorbei und sind die Preise für
+morgen noch nicht da, liefert der Sensor ebenfalls `unknown`. Node-RED fragt dafür alle 5 Minuten
+den Dienst `tibber_prices.find_cheapest_block` (Dauer 1 h) ab und zeigt dessen Startzeit
+(bzw. `JETZT`, wenn der Block läuft). Gilt für Matrix5 und Matrix6.
+
 ## MQTT
 
 | Topic | Richtung | Payload |
